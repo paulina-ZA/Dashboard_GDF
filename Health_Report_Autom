@@ -1,0 +1,168 @@
+import pandas as pd
+import os
+import numpy as np
+
+# ==========================================
+# 1. RUTAS Y CONFIGURACIÓN
+# ==========================================
+BASE_DIR = os.path.dirname(os.path.abspath(__file__))
+DOWNLOADS_PATH = r'C:\Users\pauli\Downloads'
+
+ARCHIVOS = {
+    'aging': os.path.join(DOWNLOADS_PATH, 'allocationAging_export (13).csv'),
+    'alloc': os.path.join(DOWNLOADS_PATH, 'allocationList_export (18).csv'),
+    'pay': os.path.join(DOWNLOADS_PATH, 'paymentSummary_export (11).csv')
+}
+
+ANNUAL_CAPACITY_FIXED = 3537235
+SOLOMONS_PREVIOUS_EFFORTS_FIXED = 572000
+ACQUISITION_RATE = 0.123 
+
+output_file = os.path.join(BASE_DIR, 'GDF_Senior_Executive_Final_Report_v14.xlsx')
+
+def get_col(df, keywords):
+    for col in df.columns:
+        if any(key.lower() in col.lower() for key in keywords): return col
+    return None
+
+def clean_numeric(series):
+    return pd.to_numeric(series.astype(str).str.replace(r'[$,]', '', regex=True), errors='coerce').fillna(0)
+
+# ==========================================
+# 2. PROCESAMIENTO DE DATOS (CHURN & DENOMINATIONS)
+# ==========================================
+print("📊 Restaurando análisis completo y procesando nuevas tareas...")
+
+df_alloc = pd.read_csv(ARCHIVOS['alloc'])
+df_aging = pd.read_csv(ARCHIVOS['aging'])
+
+c_status = get_col(df_alloc, ['status'])
+c_date_cancel = get_col(df_alloc, ['cancel date', 'status date'])
+c_date_res = get_col(df_alloc, ['reservation date'])
+c_usage = get_col(df_alloc, ['usage', 'kwh'])
+c_title = get_col(df_alloc, ['allocation title'])
+c_reason = get_col(df_alloc, ['reason', 'cancel reason'])
+
+df_alloc[c_usage] = clean_numeric(df_alloc[c_usage])
+df_alloc[c_date_cancel] = pd.to_datetime(df_alloc[c_date_cancel], errors='coerce')
+df_alloc[c_date_res] = pd.to_datetime(df_alloc[c_date_res], errors='coerce')
+df_alloc['ReportDate'] = df_alloc[c_date_cancel].fillna(df_alloc[c_date_res])
+
+# Análisis de Mora (Aging)
+mora_cols = ['1-30 Days', '31-60 Days', '61-90 Days', '91-120 Days', '121+ Days']
+df_aging['mo_overdue'] = (df_aging[mora_cols] > 0).sum(axis=1)
+df_alloc['del_months'] = df_alloc[c_title].map(df_aging.set_index('Allocation Title')['mo_overdue']).fillna(0).astype(int)
+
+# Lógica de Denominación
+def set_denom(row):
+    st = str(row[c_status]).strip()
+    rs = str(row[c_reason]).strip().lower()
+    rd = row['ReportDate']
+    mo = row['del_months']
+    if any(x in st for x in ['Cancelled', 'Pending Cancellation', 'Submitted']):
+        if mo > 0 and 'delinquent' in rs: return "Delinquent"
+        return "Cancelled"
+    if pd.notnull(rd) and rd.month > 7 and st in ['Pending Activation', 'Reserved in Facility']:
+        return "Solomons acquisition efforts"
+    if st == 'Active' and pd.notnull(rd) and rd.month == 7:
+        return "Active from original purchase"
+    return "Other Active Accounts"
+
+df_alloc['Denomination'] = df_alloc.apply(set_denom, axis=1)
+
+# Lógica de Churn Velocity & Rate %
+df_canc = df_alloc[df_alloc[c_reason].notna() | df_alloc[c_date_cancel].notna()].copy()
+df_canc['Month'] = df_canc['ReportDate'].dt.month
+churn_data = df_canc.groupby('Month').agg({c_status: 'count', c_usage: 'sum'}).reset_index()
+churn_data.columns = ['Month', 'Qty_Cancelled', 'kWh_Lost']
+churn_data['Churn_Rate_Pct'] = (churn_data['kWh_Lost'] / ANNUAL_CAPACITY_FIXED)
+
+# ==========================================
+# 3. TASK 2: PAYMENT SUMMARY (PAY TO GDF)
+# ==========================================
+df_pay = pd.read_csv(ARCHIVOS['pay'])
+c_pay_amt = get_col(df_pay, ['payment amount'])
+c_fees = get_col(df_pay, ['client fees'])
+c_inv_total = get_col(df_pay, ['invoice total'])
+c_paid_date = get_col(df_pay, ['paid out date'])
+c_inv_date = get_col(df_pay, ['invoice date'])
+
+df_pay[c_pay_amt] = clean_numeric(df_pay[c_pay_amt])
+df_pay[c_fees] = clean_numeric(df_pay[c_fees])
+df_pay[c_inv_total] = clean_numeric(df_pay[c_inv_total])
+df_pay['Pay to GDF'] = df_pay[c_pay_amt] - df_pay[c_fees]
+
+df_pay[c_paid_date] = pd.to_datetime(df_pay[c_paid_date], errors='coerce')
+mask_pay = (df_pay[c_paid_date] >= '2025-11-20') & (df_pay[c_paid_date] <= '2025-12-22')
+df_pay_filtered = df_pay.loc[mask_pay].copy()
+
+pay_summary_final = df_pay_filtered.groupby(c_inv_date).agg({
+    c_inv_total: 'sum',
+    c_pay_amt: 'sum',
+    c_fees: 'sum',
+    'Pay to GDF': 'sum'
+}).reset_index()
+
+# ==========================================
+# 4. EXPORTACIÓN
+# ==========================================
+try:
+    with pd.ExcelWriter(output_file, engine='xlsxwriter') as writer:
+        workbook = writer.book
+        h_fmt = workbook.add_format({'bold': True, 'bg_color': '#1F4E78', 'font_color': 'white', 'border': 1})
+        n_fmt = workbook.add_format({'num_format': '#,##0.00', 'border': 1})
+        p_fmt = workbook.add_format({'num_format': '0.00%', 'border': 1})
+        
+        ws = workbook.add_worksheet('Executive Dashboard')
+        ws.hide_gridlines(2)
+
+        # I. SOLOMON EFFORTS
+        sol_kwh = df_alloc[df_alloc['Denomination'] == "Solomons acquisition efforts"][c_usage].sum()
+        ws.write('B2', 'I. SOLOMON EFFORTS & PAYOUT', h_fmt)
+        ws.write('B3', 'Current Solomon Efforts (kWh)', n_fmt); ws.write('C3', sol_kwh, n_fmt)
+        ws.write('B4', 'Solomons Previous Efforts', n_fmt); ws.write('C4', SOLOMONS_PREVIOUS_EFFORTS_FIXED, n_fmt)
+        delta = sol_kwh - SOLOMONS_PREVIOUS_EFFORTS_FIXED
+        ws.write('B5', 'EXTRA EFFORTS (Delta)', h_fmt); ws.write('C5', delta, n_fmt)
+        ws.write('B6', 'TOTAL PAYOUT @0.123', h_fmt); ws.write('C6', delta * ACQUISITION_RATE, n_fmt)
+
+        # II. STATUS DISTRIBUTION
+        status_sum = df_alloc[c_status].value_counts().reset_index()
+        ws.write('E2', 'II. STATUS DISTRIBUTION', h_fmt)
+        ws.write_row('E3', ['Status', 'Count'], h_fmt)
+        for i, row in status_sum.iterrows():
+            ws.write(3+i, 4, row.iloc[0], n_fmt); ws.write(3+i, 5, row.iloc[1], n_fmt)
+
+        # III. CHURN VELOCITY & RATE %
+        ws.write('H2', 'III. CHURN VELOCITY & RATE', h_fmt)
+        ws.write_row('H3', ['Month', 'Qty', 'kWh Lost', 'Churn %'], h_fmt)
+        for i, row in churn_data.iterrows():
+            if pd.notnull(row['Month']):
+                ws.write(3+i, 7, int(row['Month']), n_fmt)
+                ws.write(3+i, 8, row['Qty_Cancelled'], n_fmt)
+                ws.write(3+i, 9, row['kWh_Lost'], n_fmt)
+                ws.write(3+i, 10, row['Churn_Rate_Pct'], p_fmt)
+
+        # IV. CANCEL REASONS
+        reason_sum = df_canc[c_reason].value_counts().reset_index()
+        ws.write('B10', 'IV. CANCEL REASONS ANALYSIS', h_fmt)
+        ws.write_row('B11', ['Reason', 'Qty'], h_fmt)
+        for i, row in reason_sum.iterrows():
+            ws.write(12+i, 1, str(row.iloc[0]), n_fmt); ws.write(12+i, 2, row.iloc[1], n_fmt)
+
+        # V. PAYMENT SUMMARY
+        ws.write('H12', 'V. PAYMENT REASONS & RATE', h_fmt)
+        ws.write_row('H13', ['Invoice Date', 'Inv Total', 'Payment', 'Fees', 'Pay to GDF'], h_fmt)
+        for i, row in pay_summary_final.iterrows():
+            ws.write(14+i, 7, str(row[0]), n_fmt)
+            ws.write(14+i, 8, row[1], n_fmt)
+            ws.write(14+i, 9, row[2], n_fmt)
+            ws.write(14+i, 10, row[3], n_fmt)
+            ws.write(14+i, 11, row[4], n_fmt)
+
+        ws.set_column('B:C', 35); ws.set_column('E:F', 20); ws.set_column('H:L', 20)
+        df_alloc.to_excel(writer, sheet_name='Master_Data', index=False)
+    
+    print(f"✅ Reporte generado exitosamente en: {output_file}")
+
+except PermissionError:
+    print(f"❌ ERROR: El archivo '{output_file}' está abierto. Ciérralo y vuelve a intentar.")
